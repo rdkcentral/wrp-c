@@ -2793,7 +2793,7 @@ void test_crud_message()
     size_t encodedSize;
     eventMsg.msg_type = WRP_MSG_TYPE__EVENT;
     eventMsg.u.event.source = "mac:format/iot" ;
-    eventMsg.u.event.dest = "dns:scytale.webpa.comcast.net/iot" ;
+    eventMsg.u.event.dest = "dns:example.net/iot" ;
     eventMsg.u.event.headers = NULL ;
     eventMsg.u.event.qos = 87 ;
     eventMsg.u.event.rdr = 55;
