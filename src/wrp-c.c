@@ -140,6 +140,7 @@ static char* getKey_MsgtypeBin( const msgpack_object key, const size_t binSize,
                                 char* keyBin );
 static void __msgpack_maps( msgpack_packer *pk, const data_t *dataMap );
 static void decodeMapRequest( msgpack_object deserialized, struct req_res_t **decodeMapReq );
+static void freeMetadataItems( data_t *metadata );
 static void mapCommonString( msgpack_packer *pk, struct req_res_t *encodeComReq );
 static int alterMap( char * buf );
 static char* strdupptr( const char *s, const char *e );
@@ -1751,7 +1752,10 @@ static void decodeRequest( msgpack_object deserialized, struct req_res_t **decod
 		                case MSGPACK_OBJECT_MAP:
 		                    WRP_DEBUG("Type of MAP\n" );
 		                    WRP_DEBUG("keyName is %s\n",keyName);
-		                    decodeMapRequest( ValueType, decodeReq );
+		                    if( ( (size_t) keySize == WRP_METADATA.length ) &&
+		                        ( 0 == memcmp( keyType.via.str.ptr, WRP_METADATA.name, WRP_METADATA.length ) ) ) {
+		                        decodeMapRequest( ValueType, decodeReq );
+		                    }
 		                    break;
 		                case MSGPACK_OBJECT_NIL:
 
@@ -1777,107 +1781,93 @@ static void decodeRequest( msgpack_object deserialized, struct req_res_t **decod
     }
 }
 
+/*
+* @brief Frees every name and value of decoded metadata and empties it.
+* @param[in] metadata the metadata of a message under decode.
+*/
+static void freeMetadataItems( data_t *metadata )
+{
+    size_t i;
+
+    if( NULL == metadata ) {
+        return;
+    }
+    for( i = 0; i < metadata->count; i++ ) {
+        free( metadata->data_items[i].name );
+        free( metadata->data_items[i].value );
+    }
+    free( metadata->data_items );
+    metadata->data_items = NULL;
+    metadata->count = 0;
+}
+
 static void decodeMapRequest( msgpack_object deserialized, struct req_res_t **decodeMapReq )
 {
-    unsigned int i = 0;
-    int n = 0, v = 0;
-    int keySize = 0;
-    char* keyString = NULL;
-    char* keyName = NULL;
-    int StringValueSize = 0;
-    char* NewStringVal, *StringValue;
-    char* mapName = NULL;
-    char *mapValue = NULL;
-    struct req_res_t *mapdecodeReq = *decodeMapReq;
-    msgpack_object_kv* p = deserialized.via.map.ptr;
+    uint32_t i;
+    size_t n = 0;
+    char *name, *value;
+    data_t *metadata = ( *decodeMapReq )->metadata;
+    msgpack_object_kv *p = deserialized.via.map.ptr;
+
     WRP_DEBUG("Map size is %d\n", deserialized.via.map.size );
 
-    WRP_DEBUG("mapdecodeReq->metadata->count is %d\n", deserialized.via.map.size );
+    /* A later map replaces an earlier one. */
+    freeMetadataItems( metadata );
 
-    if( deserialized.via.map.size != 0 ) {
-        mapdecodeReq->metadata->count = deserialized.via.map.size;
-        mapdecodeReq->metadata->data_items = ( struct data* )malloc( sizeof( struct data ) * ( deserialized.via.map.size ) );
-
+    if( 0 == deserialized.via.map.size ) {
+        return;
     }
-	if(mapdecodeReq->metadata->data_items != NULL)
-	{
-		while( i < deserialized.via.map.size )
-		{
-		    msgpack_object keyType = p->key;
-		    msgpack_object ValueType = p->val;
-		    keySize = keyType.via.str.size;
-		    keyString = ( char* ) malloc( keySize + 1 );
-			if(keyString != NULL)
-			{
-				keyName = NULL;
-				keyName = getKey_MsgtypeStr( keyType, keySize, keyString );
-				if( keyName != NULL )
-				{
-				    mapName = strdup(keyName);
-				    if(mapName)
-				    {
-				    	mapdecodeReq->metadata->data_items[n].name = mapName;
-				    }
-				    else
-				    {
-				    	mapdecodeReq->metadata->data_items[n].name = NULL;
-				    }
-				    n++;
 
-				    switch( ValueType.type ) 
-				    {
-				        case MSGPACK_OBJECT_POSITIVE_INTEGER: 
-				        {
-				            WRP_DEBUG("Map value is int %" PRId64 "\n", ValueType.via.i64 );
-				            sprintf( mapdecodeReq->metadata->data_items[v].value, "%" PRId64, ValueType.via.i64 );
-				            v++;
-				        }
-				        break;
-				        case MSGPACK_OBJECT_BOOLEAN: 
-				        {
-				            WRP_DEBUG("Map value boolean %d\n", ValueType.via.boolean ? true : false );
-				            mapdecodeReq->metadata->data_items[v].value = ValueType.via.boolean ? "true" : "false";
-				            v++;
-				        }
-				        break;
-				        case MSGPACK_OBJECT_STR: 
-				        {
-				            StringValueSize = ValueType.via.str.size;
-				            NewStringVal = ( char* ) malloc( StringValueSize + 1 );
-							if(NewStringVal != NULL)
-							{
-						        StringValue = getKey_MsgtypeStr( ValueType, StringValueSize, NewStringVal );
-						        mapValue = strdup(StringValue);
-						        mapdecodeReq->metadata->data_items[v].value = mapValue;
-						        v++;
-						        free( NewStringVal );
-							}
-							else
-							{
-								WRP_ERROR("Memory allocation failed\n" );
-							}
-				        }
-				        break;
-				        default:
-				            WRP_ERROR("Unknown data format inside MAP\n" );
-				            break;
-				    }
-				}
+    metadata->data_items = ( struct data * ) calloc( deserialized.via.map.size, sizeof( struct data ) );
+    if( NULL == metadata->data_items ) {
+        WRP_ERROR("Memory allocation failed\n" );
+        return;
+    }
 
-				p++;
-				i++;
-				free( keyString );
-			}
-			else
-			{
-				WRP_ERROR("Memory allocation failed\n" );
-			}
-		}
-	}
-	else
-	{
-		WRP_ERROR("Memory allocation failed\n" );
-	}
+    for( i = 0; i < deserialized.via.map.size; i++, p++ ) {
+        if( MSGPACK_OBJECT_STR != p->key.type ) {
+            WRP_ERROR("Map key is not a string\n" );
+            continue;
+        }
+
+        switch( p->val.type ) {
+            case MSGPACK_OBJECT_POSITIVE_INTEGER:
+                value = ( char * ) malloc( 21 );
+                if( NULL != value ) {
+                    snprintf( value, 21, "%" PRIu64, p->val.via.u64 );
+                }
+                break;
+            case MSGPACK_OBJECT_NEGATIVE_INTEGER:
+                value = ( char * ) malloc( 21 );
+                if( NULL != value ) {
+                    snprintf( value, 21, "%" PRId64, p->val.via.i64 );
+                }
+                break;
+            case MSGPACK_OBJECT_BOOLEAN:
+                value = strdup( p->val.via.boolean ? "true" : "false" );
+                break;
+            case MSGPACK_OBJECT_STR:
+                value = strndup( p->val.via.str.ptr, p->val.via.str.size );
+                break;
+            default:
+                WRP_ERROR("Unknown data format inside MAP\n" );
+                continue;
+        }
+
+        name = strndup( p->key.via.str.ptr, p->key.via.str.size );
+        if( ( NULL == name ) || ( NULL == value ) ) {
+            WRP_ERROR("Memory allocation failed\n" );
+            free( name );
+            free( value );
+            continue;
+        }
+
+        metadata->data_items[n].name = name;
+        metadata->data_items[n].value = value;
+        n++;
+    }
+
+    metadata->count = n;
 }
 
 
@@ -1966,7 +1956,7 @@ static ssize_t __wrp_bytes_to_struct( const void *bytes, const size_t length,
                         msg->msg_type = decodeReq->msgType;
                         msg->u.auth.status = decodeReq->statusValue;
                         *msg_ptr = msg;
-                        free( decodeReq->metadata->data_items );
+                        freeMetadataItems( decodeReq->metadata );
                         free( decodeReq->metadata );
                         free( decodeReq );
                         return length;
@@ -2024,13 +2014,14 @@ static ssize_t __wrp_bytes_to_struct( const void *bytes, const size_t length,
                         msg->u.reg.service_name = decodeReq->service_name;
                         msg->u.reg.url = decodeReq->url;
                         *msg_ptr = msg;
-                        free( decodeReq->metadata->data_items );
+                        freeMetadataItems( decodeReq->metadata );
                         free( decodeReq->metadata );
                         free( decodeReq );
                         return length;
                     case WRP_MSG_TYPE__SVC_ALIVE:
                         msg->msg_type = decodeReq->msgType;
                         *msg_ptr = msg;
+                        freeMetadataItems( decodeReq->metadata );
                         free( decodeReq->metadata );
                         free( decodeReq );
                         return length;
@@ -2062,7 +2053,7 @@ static ssize_t __wrp_bytes_to_struct( const void *bytes, const size_t length,
                         *msg_ptr = msg;
                         return length;
                     default:
-                        free( decodeReq->metadata->data_items );
+                        freeMetadataItems( decodeReq->metadata );
                         break;
                 }
                 break; 

@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <cimplog.h>
 
+#include <msgpack.h>
 #include "../src/wrp-c.h"
 
 #define LOGGING_MODULE   "WRP-C UNIT TEST"
@@ -3047,6 +3048,193 @@ void test_wrp_does_service_match()
     }
 }
 
+static void pk_str( msgpack_packer *pk, const char *s, size_t n )
+{
+    msgpack_pack_str( pk, n );
+    msgpack_pack_str_body( pk, s, n );
+}
+
+/* The head of a message: msg_type, source and dest, then the entries the
+ * test adds, entries in all. */
+static void pk_head( msgpack_packer *pk, int msg_type, uint32_t entries )
+{
+    msgpack_pack_map( pk, entries );
+    pk_str( pk, "msg_type", 8 );
+    msgpack_pack_int( pk, msg_type );
+    pk_str( pk, "source", 6 );
+    pk_str( pk, "a/b", 3 );
+    pk_str( pk, "dest", 4 );
+    pk_str( pk, "c/d", 3 );
+}
+
+static void check_item( const data_t *m, size_t i, const char *name, const char *value )
+{
+    CU_ASSERT( i < m->count );
+    if( i < m->count ) {
+        CU_ASSERT_STRING_EQUAL( m->data_items[i].name, name );
+        CU_ASSERT_STRING_EQUAL( m->data_items[i].value, value );
+    }
+}
+
+/* Each type of metadata value: the decoder keeps integers, booleans and
+ * strings on the heap and skips the other values and the keys that are
+ * no string, so that wrp_free_struct() frees only what it allocated. */
+void test_metadata_value_types()
+{
+    msgpack_sbuffer sb;
+    msgpack_packer pk;
+    wrp_msg_t *msg = NULL;
+
+    msgpack_sbuffer_init( &sb );
+    msgpack_packer_init( &pk, &sb, msgpack_sbuffer_write );
+    pk_head( &pk, WRP_MSG_TYPE__EVENT, 4 );
+    pk_str( &pk, "metadata", 8 );
+    msgpack_pack_map( &pk, 7 );
+    pk_str( &pk, "i", 1 ); msgpack_pack_uint64( &pk, 5 );
+    pk_str( &pk, "n", 1 ); msgpack_pack_int64( &pk, -3 );
+    pk_str( &pk, "b", 1 ); msgpack_pack_true( &pk );
+    pk_str( &pk, "s", 1 ); pk_str( &pk, "x", 1 );
+    pk_str( &pk, "f", 1 ); msgpack_pack_double( &pk, 1.5 );
+    pk_str( &pk, "z", 1 ); msgpack_pack_nil( &pk );
+    msgpack_pack_int( &pk, 7 ); pk_str( &pk, "y", 1 );
+
+    CU_ASSERT( wrp_to_struct( sb.data, sb.size, WRP_BYTES, &msg ) > 0 );
+    if( msg ) {
+        const data_t *m = msg->u.event.metadata;
+        CU_ASSERT_PTR_NOT_NULL( m );
+        if( m ) {
+            CU_ASSERT_EQUAL( m->count, 4 );
+            check_item( m, 0, "i", "5" );
+            check_item( m, 1, "n", "-3" );
+            check_item( m, 2, "b", "true" );
+            check_item( m, 3, "s", "x" );
+        }
+        wrp_free_struct( msg );
+    }
+    msgpack_sbuffer_destroy( &sb );
+}
+
+/* Only the key "metadata" itself names the metadata: a map under a key
+ * that only starts with it, up to a NUL byte, leaves it as it was. */
+void test_metadata_key_exact()
+{
+    msgpack_sbuffer sb;
+    msgpack_packer pk;
+    wrp_msg_t *msg = NULL;
+
+    msgpack_sbuffer_init( &sb );
+    msgpack_packer_init( &pk, &sb, msgpack_sbuffer_write );
+    pk_head( &pk, WRP_MSG_TYPE__EVENT, 6 );
+    pk_str( &pk, "metadata", 8 );
+    msgpack_pack_map( &pk, 1 );
+    pk_str( &pk, "k", 1 ); pk_str( &pk, "1", 1 );
+    pk_str( &pk, "metadata\0x", 10 );
+    msgpack_pack_map( &pk, 1 );
+    pk_str( &pk, "k", 1 ); pk_str( &pk, "2", 1 );
+    pk_str( &pk, "other", 5 );
+    msgpack_pack_map( &pk, 1 );
+    pk_str( &pk, "k", 1 ); pk_str( &pk, "3", 1 );
+
+    CU_ASSERT( wrp_to_struct( sb.data, sb.size, WRP_BYTES, &msg ) > 0 );
+    if( msg ) {
+        const data_t *m = msg->u.event.metadata;
+        CU_ASSERT_PTR_NOT_NULL( m );
+        if( m ) {
+            CU_ASSERT_EQUAL( m->count, 1 );
+            check_item( m, 0, "k", "1" );
+        }
+        wrp_free_struct( msg );
+    }
+    msgpack_sbuffer_destroy( &sb );
+}
+
+/* Two maps under the key "metadata": the second replaces the first, and
+ * the memory check of the test run sees a leak or a double free if the
+ * decoder loses or frees the first one wrong. An empty second map leaves
+ * no metadata item. */
+void test_metadata_replaced()
+{
+    int empty;
+
+    for( empty = 0; empty < 2; empty++ ) {
+        msgpack_sbuffer sb;
+        msgpack_packer pk;
+        wrp_msg_t *msg = NULL;
+
+        msgpack_sbuffer_init( &sb );
+        msgpack_packer_init( &pk, &sb, msgpack_sbuffer_write );
+        pk_head( &pk, WRP_MSG_TYPE__EVENT, 5 );
+        pk_str( &pk, "metadata", 8 );
+        msgpack_pack_map( &pk, 2 );
+        pk_str( &pk, "k", 1 ); pk_str( &pk, "1", 1 );
+        pk_str( &pk, "i", 1 ); msgpack_pack_uint64( &pk, 1 );
+        pk_str( &pk, "metadata", 8 );
+        if( empty ) {
+            msgpack_pack_map( &pk, 0 );
+        } else {
+            msgpack_pack_map( &pk, 1 );
+            pk_str( &pk, "k", 1 ); pk_str( &pk, "2", 1 );
+        }
+
+        CU_ASSERT( wrp_to_struct( sb.data, sb.size, WRP_BYTES, &msg ) > 0 );
+        if( msg ) {
+            const data_t *m = msg->u.event.metadata;
+            CU_ASSERT_PTR_NOT_NULL( m );
+            if( m ) {
+                if( empty ) {
+                    CU_ASSERT_EQUAL( m->count, 0 );
+                } else {
+                    CU_ASSERT_EQUAL( m->count, 1 );
+                    check_item( m, 0, "k", "2" );
+                }
+            }
+            wrp_free_struct( msg );
+        }
+        msgpack_sbuffer_destroy( &sb );
+    }
+}
+
+/* AUTH, SVC_REGISTRATION and SVC_ALIVE carry no metadata in wrp_msg_t:
+ * the decoder drops it, and the memory check of the test run sees a leak
+ * if it drops the names and values without freeing them. */
+void test_metadata_dropped()
+{
+    static const int types[] = { WRP_MSG_TYPE__AUTH,
+                                 WRP_MSG_TYPE__SVC_REGISTRATION,
+                                 WRP_MSG_TYPE__SVC_ALIVE };
+    size_t t;
+
+    for( t = 0; t < sizeof( types ) / sizeof( types[0] ); t++ ) {
+        msgpack_sbuffer sb;
+        msgpack_packer pk;
+        wrp_msg_t *msg = NULL;
+
+        msgpack_sbuffer_init( &sb );
+        msgpack_packer_init( &pk, &sb, msgpack_sbuffer_write );
+        /* only the fields that the message keeps, and the metadata */
+        if( WRP_MSG_TYPE__SVC_REGISTRATION == types[t] ) {
+            msgpack_pack_map( &pk, 4 );
+            pk_str( &pk, "service_name", 12 ); pk_str( &pk, "svc", 3 );
+            pk_str( &pk, "url", 3 ); pk_str( &pk, "tcp://127.0.0.1:1", 17 );
+        } else {
+            msgpack_pack_map( &pk, 2 );
+        }
+        pk_str( &pk, "msg_type", 8 );
+        msgpack_pack_int( &pk, types[t] );
+        pk_str( &pk, "metadata", 8 );
+        msgpack_pack_map( &pk, 2 );
+        pk_str( &pk, "k", 1 ); pk_str( &pk, "v", 1 );
+        pk_str( &pk, "i", 1 ); msgpack_pack_uint64( &pk, 1 );
+
+        CU_ASSERT( wrp_to_struct( sb.data, sb.size, WRP_BYTES, &msg ) > 0 );
+        if( msg ) {
+            CU_ASSERT_EQUAL( msg->msg_type, types[t] );
+            wrp_free_struct( msg );
+        }
+        msgpack_sbuffer_destroy( &sb );
+    }
+}
+
 void add_suites( CU_pSuite *suite )
 {
     *suite = CU_add_suite( "wrp-c encoding tests", NULL, NULL );
@@ -3056,6 +3244,10 @@ void add_suites( CU_pSuite *suite )
     CU_add_test( *suite, "Test CRUD message", test_crud_message );
     CU_add_test( *suite, "Test wrp_get_msg_element", test_wrp_get_msg_element );
     CU_add_test( *suite, "Test wrp_does_service_match", test_wrp_does_service_match );
+    CU_add_test( *suite, "Test each type of metadata value", test_metadata_value_types );
+    CU_add_test( *suite, "Test the exact metadata key", test_metadata_key_exact );
+    CU_add_test( *suite, "Test metadata of messages that drop it", test_metadata_dropped );
+    CU_add_test( *suite, "Test a second metadata map", test_metadata_replaced );
 }
 
 /*----------------------------------------------------------------------------*/
