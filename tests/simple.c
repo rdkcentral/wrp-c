@@ -3047,6 +3047,140 @@ void test_wrp_does_service_match()
     }
 }
 
+/* A message of the given number of entries: msg_type 4, source, dest and
+ * string fillers, as a fixmap below 16 entries and a map16 from there. */
+static size_t make_event_map( uint8_t *buf, unsigned int entries )
+{
+    size_t n = 0;
+    unsigned int i;
+    char key[3];
+
+    if( entries < 16 ) {
+        buf[n++] = 0x80 | entries;
+    } else {
+        buf[n++] = 0xde;
+        buf[n++] = ( entries >> 8 ) & 0xff;
+        buf[n++] = entries & 0xff;
+    }
+    buf[n++] = 0xa8; memcpy( buf + n, "msg_type", 8 ); n += 8;
+    buf[n++] = 0x04;
+    buf[n++] = 0xa6; memcpy( buf + n, "source", 6 ); n += 6;
+    buf[n++] = 0xa3; memcpy( buf + n, "a/b", 3 ); n += 3;
+    buf[n++] = 0xa4; memcpy( buf + n, "dest", 4 ); n += 4;
+    buf[n++] = 0xa3; memcpy( buf + n, "c/d", 3 ); n += 3;
+    for( i = 3; i < entries; i++ ) {
+        key[0] = 'x';
+        key[1] = (char) ( '0' + i / 10 );
+        key[2] = (char) ( '0' + i % 10 );
+        buf[n++] = 0xa3; memcpy( buf + n, key, 3 ); n += 3;
+        buf[n++] = 0xa1; buf[n++] = 'v';
+    }
+    return n;
+}
+
+void test_append_metadata_map_kinds()
+{
+    struct data meta_pack[1] = { { "k", "v" } };
+    const data_t metapack = { 1, meta_pack };
+    void *metadataPack = NULL;
+    void *appended = NULL;
+    uint8_t buf[512];
+    size_t len, size;
+    ssize_t packed;
+    wrp_msg_t *msg = NULL;
+
+    packed = wrp_pack_metadata( &metapack, &metadataPack );
+    CU_ASSERT( packed > 0 );
+
+    /* fixmap of 14: room for the metadata */
+    len = make_event_map( buf, 14 );
+    size = appendEncodedData( &appended, buf, len, metadataPack, packed );
+    CU_ASSERT_EQUAL( size, len + packed );
+    CU_ASSERT_EQUAL( ( ( uint8_t * ) appended )[0], 0x8f );
+    CU_ASSERT( wrp_to_struct( appended, size, WRP_BYTES, &msg ) > 0 );
+    if( msg ) {
+        CU_ASSERT_PTR_NOT_NULL( msg->u.event.metadata );
+        wrp_free_struct( msg );
+        msg = NULL;
+    }
+    free( appended );
+    appended = NULL;
+
+    /* fixmap of 15: no room, and the size says so */
+    len = make_event_map( buf, 15 );
+    size = appendEncodedData( &appended, buf, len, metadataPack, packed );
+    CU_ASSERT_EQUAL( size, 0 );
+    free( appended );
+    appended = NULL;
+
+    /* map16: the count grows and the header stays a map16 */
+    len = make_event_map( buf, 16 );
+    size = appendEncodedData( &appended, buf, len, metadataPack, packed );
+    CU_ASSERT_EQUAL( size, len + packed );
+    CU_ASSERT_EQUAL( ( ( uint8_t * ) appended )[0], 0xde );
+    CU_ASSERT_EQUAL( ( ( uint8_t * ) appended )[2], 17 );
+    CU_ASSERT( wrp_to_struct( appended, size, WRP_BYTES, &msg ) > 0 );
+    if( msg ) {
+        CU_ASSERT_PTR_NOT_NULL( msg->u.event.metadata );
+        CU_ASSERT_STRING_EQUAL( msg->u.event.source, "a/b" );
+        wrp_free_struct( msg );
+    }
+    free( appended );
+    appended = NULL;
+
+    /* map32: msgpack allows a small map with a map32 header, and the
+     * count of four bytes grows the same way */
+    len = make_event_map( buf + 4, 3 ) + 4;
+    buf[0] = 0xdf; buf[1] = 0; buf[2] = 0; buf[3] = 0; buf[4] = 3;
+    size = appendEncodedData( &appended, buf, len, metadataPack, packed );
+    CU_ASSERT_EQUAL( size, len + packed );
+    CU_ASSERT_EQUAL( ( ( uint8_t * ) appended )[0], 0xdf );
+    CU_ASSERT_EQUAL( ( ( uint8_t * ) appended )[4], 4 );
+    msg = NULL;
+    CU_ASSERT( wrp_to_struct( appended, size, WRP_BYTES, &msg ) > 0 );
+    if( msg ) {
+        CU_ASSERT_PTR_NOT_NULL( msg->u.event.metadata );
+        CU_ASSERT_STRING_EQUAL( msg->u.event.dest, "c/d" );
+        wrp_free_struct( msg );
+    }
+    free( appended );
+    appended = NULL;
+
+    /* the counts carry into the next byte and stop at their maximum;
+     * alterMap() reads only the header, so a header is enough here */
+    {
+        static const struct {
+            uint8_t hdr[5];
+            size_t len;
+            int ok;
+            uint8_t want[5];
+        } c[] = {
+            { { 0xde, 0x00, 0xff }, 3, 1, { 0xde, 0x01, 0x00 } },
+            { { 0xde, 0xff, 0xfe }, 3, 1, { 0xde, 0xff, 0xff } },
+            { { 0xde, 0xff, 0xff }, 3, 0, { 0 } },
+            { { 0xdf, 0x00, 0x00, 0x00, 0xff }, 5, 1, { 0xdf, 0x00, 0x00, 0x01, 0x00 } },
+            { { 0xdf, 0x00, 0xff, 0xff, 0xff }, 5, 1, { 0xdf, 0x01, 0x00, 0x00, 0x00 } },
+            { { 0xdf, 0xff, 0xff, 0xff, 0xfe }, 5, 1, { 0xdf, 0xff, 0xff, 0xff, 0xff } },
+            { { 0xdf, 0xff, 0xff, 0xff, 0xff }, 5, 0, { 0 } },
+        };
+        size_t k;
+
+        for( k = 0; k < sizeof( c ) / sizeof( c[0] ); k++ ) {
+            size = appendEncodedData( &appended, ( void * ) c[k].hdr, c[k].len,
+                                      metadataPack, packed );
+            if( c[k].ok ) {
+                CU_ASSERT_EQUAL( size, c[k].len + packed );
+                CU_ASSERT( 0 == memcmp( appended, c[k].want, c[k].len ) );
+            } else {
+                CU_ASSERT_EQUAL( size, 0 );
+            }
+            free( appended );
+            appended = NULL;
+        }
+    }
+    free( metadataPack );
+}
+
 void add_suites( CU_pSuite *suite )
 {
     *suite = CU_add_suite( "wrp-c encoding tests", NULL, NULL );
@@ -3056,6 +3190,7 @@ void add_suites( CU_pSuite *suite )
     CU_add_test( *suite, "Test CRUD message", test_crud_message );
     CU_add_test( *suite, "Test wrp_get_msg_element", test_wrp_get_msg_element );
     CU_add_test( *suite, "Test wrp_does_service_match", test_wrp_does_service_match );
+    CU_add_test( *suite, "Test appendEncodedData on each kind of map", test_append_metadata_map_kinds );
 }
 
 /*----------------------------------------------------------------------------*/

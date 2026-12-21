@@ -141,7 +141,7 @@ static char* getKey_MsgtypeBin( const msgpack_object key, const size_t binSize,
 static void __msgpack_maps( msgpack_packer *pk, const data_t *dataMap );
 static void decodeMapRequest( msgpack_object deserialized, struct req_res_t **decodeMapReq );
 static void mapCommonString( msgpack_packer *pk, struct req_res_t *encodeComReq );
-static int alterMap( char * buf );
+static int alterMap( char * buf, size_t size );
 static char* strdupptr( const char *s, const char *e );
 
 
@@ -2141,26 +2141,49 @@ static ssize_t __wrp_base64_to_struct( const void *base64_data, const size_t bas
  * @param[out] return 0 in success or less than 1 in failure case
  */
 
-static int alterMap( char * buf )
+static int alterMap( char * buf, size_t size )
 {
-    //Extract 1st byte from binary stream which holds type and map size
-    unsigned char *byte = ( unsigned char * )( &( buf[0] ) ) ;
-    int mapSize;
-    WRP_DEBUG("First byte in hex : %x\n", 0xff & *byte );
-    //Calculate map size
-    mapSize = ( 0xff & *byte ) % 0x10;
-    WRP_DEBUG("Map size is :%d\n", mapSize );
+    unsigned char *byte = ( unsigned char * ) buf;
+    uint32_t mapSize;
 
-    if( mapSize == 15 ) {
-        WRP_ERROR("Msgpack Map (fixmap) is already at its MAX size i.e. 15\n" );
+    WRP_DEBUG("First byte in hex : %x\n", 0xff & *byte );
+    if( ( size >= 1 ) && ( byte[0] >= 0x80 ) && ( byte[0] <= 0x8f ) ) {
+        /* fixmap: the count is in the low four bits */
+        mapSize = byte[0] & 0x0f;
+        if( mapSize + METADATA_MAP_SIZE > 15 ) {
+            WRP_ERROR("Msgpack Map (fixmap) has no room for the metadata\n" );
+            return -1;
+        }
+        mapSize += METADATA_MAP_SIZE;
+        byte[0] = 0x80 | mapSize;
+    } else if( ( size >= 3 ) && ( byte[0] == 0xde ) ) {
+        /* map16: a big-endian count of two bytes follows */
+        mapSize = ( ( uint32_t ) byte[1] << 8 ) | byte[2];
+        if( mapSize + METADATA_MAP_SIZE > 0xffff ) {
+            WRP_ERROR("Msgpack Map (map16) has no room for the metadata\n" );
+            return -1;
+        }
+        mapSize += METADATA_MAP_SIZE;
+        byte[1] = ( mapSize >> 8 ) & 0xff;
+        byte[2] = mapSize & 0xff;
+    } else if( ( size >= 5 ) && ( byte[0] == 0xdf ) ) {
+        /* map32: a big-endian count of four bytes follows */
+        mapSize = ( ( uint32_t ) byte[1] << 24 ) | ( ( uint32_t ) byte[2] << 16 ) |
+                  ( ( uint32_t ) byte[3] << 8 ) | byte[4];
+        if( mapSize > UINT32_MAX - METADATA_MAP_SIZE ) {
+            WRP_ERROR("Msgpack Map (map32) has no room for the metadata\n" );
+            return -1;
+        }
+        mapSize += METADATA_MAP_SIZE;
+        byte[1] = ( mapSize >> 24 ) & 0xff;
+        byte[2] = ( mapSize >> 16 ) & 0xff;
+        byte[3] = ( mapSize >> 8 ) & 0xff;
+        byte[4] = mapSize & 0xff;
+    } else {
+        WRP_ERROR("Encoded message is not a msgpack map\n" );
         return -1;
     }
-
-    *byte = *byte + METADATA_MAP_SIZE;
-    mapSize = ( 0xff & *byte ) % 0x10;
-    WRP_DEBUG("New Map size : %d\n", mapSize );
-    //Update 1st byte with new MAP size
-    buf[0] = *byte;
+    WRP_DEBUG("New Map size : %u\n", mapSize );
     return 0;
 }
 
@@ -2190,10 +2213,10 @@ size_t appendEncodedData( void **appendData, void *encodedBuffer, size_t encoded
 		//Append 2nd encoded buf with 1st encoded buf
 		memcpy( *appendData + ( encodedSize ), metadataPack, metadataSize );
 		//Alter MAP
-		int ret = alterMap( ( char * ) * appendData );
+		int ret = alterMap( ( char * ) * appendData, encodedSize );
 
 		if( ret ) {
-		    return -1;
+		    return 0;
 		}
 		return ( encodedSize + metadataSize );
 	}
@@ -2205,7 +2228,7 @@ size_t appendEncodedData( void **appendData, void *encodedBuffer, size_t encoded
     else
 	WRP_ERROR("metadataPack is NULL or empty\n" );
 
-    return -1;
+    return 0;
 }
 
 /**
